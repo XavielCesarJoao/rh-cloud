@@ -13,7 +13,24 @@ return [
     |
     */
 
-    'name' => env('APP_NAME', 'Laravel'),
+    'name' => env('APP_NAME', 'RH Cloud'),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Application Version
+    |--------------------------------------------------------------------------
+    |
+    | This value represents the current semantic version of the application
+    | displayed in the UI and updated on releases.
+    |
+    */
+
+    'version' => env(
+        'APP_VERSION',
+        is_file(base_path('VERSION'))
+            ? trim((string) file_get_contents(base_path('VERSION')))
+            : '0.1.0',
+    ),
 
     /*
     |--------------------------------------------------------------------------

@@ -1,0 +1,125 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+jobs:
+  ci:
+    name: Quality & Automated Tests
+    if: "!contains(github.event.head_commit.message, '[skip ci]')"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup PHP 8.3
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          tools: composer:v2
+          coverage: none
+          ini-values: memory_limit=512M
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Application & Build Assets
+        run: composer setup
+
+      - name: Run Lint, Static Analysis & Pest Tests
+        run: composer ci:check
+
+      # Próxima etapa de QA: aqui entrará o job E2E com Java + Maven + Cucumber + Selenium Headless.
+
+  release-and-deploy:
+    name: Version Release & Render Deploy
+    needs: ci
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !contains(github.event.head_commit.message, '[skip ci]')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Calculate SemVer, Tag & Publish GitHub Release
+        id: semver
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          CURRENT_FILE_VERSION=$(tr -d '[:space:]' < VERSION)
+          if git rev-parse "v${CURRENT_FILE_VERSION}" >/dev/null 2>&1 && [ "$(git rev-list -n 1 "v${CURRENT_FILE_VERSION}")" = "$(git rev-parse HEAD)" ]; then
+            echo "Commit atual já possui a release v${CURRENT_FILE_VERSION}."
+            echo "version=${CURRENT_FILE_VERSION}" >> "$GITHUB_OUTPUT"
+            echo "tag=v${CURRENT_FILE_VERSION}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          LAST_TAG=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1)
+
+          if [ -z "$LAST_TAG" ]; then
+            NEXT_VERSION="${CURRENT_FILE_VERSION:-0.1.0}"
+          else
+            BASE_VERSION="${LAST_TAG#v}"
+            IFS='.' read -r MAJOR MINOR PATCH <<< "$BASE_VERSION"
+
+            COMMITS=$(git log "${LAST_TAG}..HEAD" --pretty=format:"%s%n%b")
+
+            if echo "$COMMITS" | grep -Eq '(BREAKING CHANGE:|^[a-zA-Z]+(\([^)]+\))?!:)'; then
+              MAJOR=$((MAJOR + 1))
+              MINOR=0
+              PATCH=0
+            elif echo "$COMMITS" | grep -Eq '^feat(\([^)]+\))?:'; then
+              MINOR=$((MINOR + 1))
+              PATCH=0
+            else
+              PATCH=$((PATCH + 1))
+            fi
+
+            NEXT_VERSION="${MAJOR}.${MINOR}.${PATCH}"
+            echo "$NEXT_VERSION" > VERSION
+            git add VERSION
+            git commit -m "chore(release): v${NEXT_VERSION} [skip ci]"
+            git push origin HEAD:main
+          fi
+
+          NEXT_TAG="v${NEXT_VERSION}"
+          git tag -a "$NEXT_TAG" -m "Release $NEXT_TAG"
+          git push origin "$NEXT_TAG"
+
+          gh release create "$NEXT_TAG" \
+            --title "$NEXT_TAG" \
+            --generate-notes
+
+          echo "version=$NEXT_VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$NEXT_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Trigger Render Deployment
+        env:
+          RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+        run: |
+          if [ -z "$RENDER_DEPLOY_HOOK_URL" ]; then
+            echo "::warning::Secret RENDER_DEPLOY_HOOK_URL ainda não configurado no GitHub. Deploy no Render ignorado."
+            exit 0
+          fi
+
+          curl -fsSL -X POST "$RENDER_DEPLOY_HOOK_URL"
+          echo "Deploy de ${{ steps.semver.outputs.tag }} disparado no Render!"
